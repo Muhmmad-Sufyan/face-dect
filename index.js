@@ -10,6 +10,8 @@ const statusEl   = document.getElementById('status');
 const statusTxt  = document.getElementById('status-text');
 const countNum   = document.getElementById('count-num');
 const countLabel = document.getElementById('count-label');
+const watchEl    = document.getElementById('watch-timer');
+const watchTimeEl = document.getElementById('watch-time');
 const stageEl    = document.querySelector('.stage');
 const camSwitch  = document.getElementById('cam-switch');
 
@@ -74,6 +76,14 @@ let lastFps       = 0;
 let firstDetectionAt = 0;
 let scanStart = performance.now();
 let scanning = true;
+
+// Watch-time tracker: accumulates how long a face has been visible while
+// face mode is on. Pauses when no face is detected; small grace window
+// keeps the timer steady through brief detection drop-outs.
+let watchAccumMs = 0;
+let watchStartedAt = 0;   // 0 = not currently in a watching session
+let watchLastSeenAt = 0;
+const WATCH_GRACE_MS = 700;
 
 let currentFacing = 'user';
 
@@ -514,6 +524,56 @@ function setStatus(state, text) {
   statusTxt.textContent = text;
 }
 
+function formatWatchTime(ms) {
+  const total = Math.max(0, Math.floor(ms / 1000));
+  const h = Math.floor(total / 3600);
+  const m = Math.floor((total % 3600) / 60);
+  const s = total % 60;
+  const pad = (n) => n.toString().padStart(2, '0');
+  if (h) return `${h}:${pad(m)}:${pad(s)}`;
+  return `${m}:${pad(s)}`;
+}
+
+function updateWatchTimer() {
+  const now = performance.now();
+
+  if (!settings.face) {
+    if (watchStartedAt) {
+      watchAccumMs += (watchLastSeenAt || now) - watchStartedAt;
+      watchStartedAt = 0;
+    }
+    watchEl.classList.add('hidden');
+    return;
+  }
+  watchEl.classList.remove('hidden');
+
+  const faces = (latestFace && latestFace.multiFaceLandmarks) || [];
+  const facePresent = faces.length > 0;
+
+  if (facePresent) {
+    watchLastSeenAt = now;
+    if (!watchStartedAt) watchStartedAt = now;
+  } else if (watchStartedAt && (now - watchLastSeenAt) > WATCH_GRACE_MS) {
+    watchAccumMs += watchLastSeenAt - watchStartedAt;
+    watchStartedAt = 0;
+  }
+  watchEl.classList.toggle('watching', facePresent);
+
+  let displayMs = watchAccumMs;
+  if (watchStartedAt) {
+    displayMs += (facePresent ? now : watchLastSeenAt) - watchStartedAt;
+  }
+  watchTimeEl.textContent = formatWatchTime(displayMs);
+}
+
+function resetWatchTimer() {
+  watchAccumMs = 0;
+  watchStartedAt = 0;
+  watchLastSeenAt = 0;
+  watchEl.classList.remove('watching');
+  watchTimeEl.textContent = '0:00';
+}
+
 function maybeMarkDetected() {
   const faces = latestFace?.multiFaceLandmarks || [];
   const haveFace = settings.face && faces.length > 0;
@@ -618,6 +678,7 @@ function render() {
   }
 
   updateCounter();
+  updateWatchTimer();
 
   maybeMarkDetected();
   if (scanning && settings.face) {
@@ -846,6 +907,7 @@ bindToggle(btnHand, 'hand', () => {
 bindToggle(btnFace, 'face', () => {
   if (!settings.face) latestFace = null;
   firstDetectionAt = 0;
+  resetWatchTimer();
 });
 bindToggle(btnBody, 'body', () => {
   if (!settings.body) latestPose = null;

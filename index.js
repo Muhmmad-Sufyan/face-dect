@@ -8,24 +8,43 @@ const loaderTxt  = document.getElementById('loader-text');
 const retryBtn   = document.getElementById('retry-btn');
 const statusEl   = document.getElementById('status');
 const statusTxt  = document.getElementById('status-text');
-const handCount  = document.getElementById('hand-count');
+const countNum   = document.getElementById('count-num');
+const countLabel = document.getElementById('count-label');
 const stageEl    = document.querySelector('.stage');
+const camSwitch  = document.getElementById('cam-switch');
 
 const btnHand     = document.getElementById('toggle-hand');
 const btnFace     = document.getElementById('toggle-face');
+const btnBody     = document.getElementById('toggle-body');
+const btnObject   = document.getElementById('toggle-object');
+const btnZone     = document.getElementById('toggle-zone');
+const btnTurbo    = document.getElementById('toggle-turbo');
+const roiEl       = document.getElementById('roi');
 const btnSkeleton = document.getElementById('toggle-skeleton');
 const btnGlow     = document.getElementById('toggle-glow');
 const btnTrail    = document.getElementById('toggle-trail');
 const btnMirror   = document.getElementById('toggle-mirror');
 
+function isMobile() {
+  return /android|iphone|ipad|ipod|mobile/i.test(navigator.userAgent || '');
+}
+const MOBILE = isMobile();
+
 const settings = {
   hand: true,
   face: false,
+  body: false,
+  object: false,
+  zone: false,
+  turbo: true,
   skeleton: true,
-  glow: true,
-  trail: true,
+  glow: !MOBILE,
+  trail: !MOBILE,
   mirror: true,
 };
+
+// ROI stored as fractions of the stage (0..1). Edited by user dragging.
+const roi = { x: 0.2, y: 0.2, w: 0.6, h: 0.6 };
 
 stageEl.classList.add('mirror');
 
@@ -34,19 +53,29 @@ const HAND_COLORS = {
   Right: { primary: '#ff37c7', secondary: '#ffa6e6' },
 };
 const FACE_COLOR = { primary: '#2ee37e', secondary: '#a8ffd1' };
+const BODY_COLOR = { primary: '#ffb13b', secondary: '#ffd98a' };
+const OBJECT_PALETTE = [
+  '#00e0ff', '#ff37c7', '#2ee37e', '#ffb13b',
+  '#a78bfa', '#f87171', '#34d399', '#60a5fa',
+  '#fbbf24', '#f472b6',
+];
 const FINGER_TIPS_SET = new Set([4, 8, 12, 16, 20]);
 
 const trailPoints = [];
 const MAX_TRAIL = 24;
 
-let latestHands = null;
-let latestFace  = null;
-let frameTimes  = [];
-let lastFps     = 0;
+let latestHands   = null;
+let latestFace    = null;
+let latestPose    = null;
+let latestObjects = [];
+let frameTimes    = [];
+let lastFps       = 0;
 
 let firstDetectionAt = 0;
 let scanStart = performance.now();
 let scanning = true;
+
+let currentFacing = 'user';
 
 function setupCanvas() {
   const rect = stageEl.getBoundingClientRect();
@@ -102,6 +131,10 @@ function buildSprites() {
     dotFlat: makeSprite(FACE_COLOR.primary, FACE_COLOR.secondary, 4, false),
     scan:    makeSprite('#00e0ff', '#7af6ff', 6, true),
   };
+  sprites.Body = {
+    joint:     makeSprite(BODY_COLOR.primary, BODY_COLOR.secondary, 14, true),
+    jointFlat: makeSprite(BODY_COLOR.primary, BODY_COLOR.secondary, 7, false),
+  };
 }
 buildSprites();
 
@@ -132,7 +165,7 @@ function getCoverTransform() {
   const vh = videoEl.videoHeight;
   const cw = canvasEl.width;
   const ch = canvasEl.height;
-  if (!vw || !vh) return { sx: cw, sy: ch, ox: 0, oy: 0 };
+  if (!vw || !vh) return { sx: cw, sy: ch, ox: 0, oy: 0, vw: 0, vh: 0 };
 
   const videoAspect  = vw / vh;
   const canvasAspect = cw / ch;
@@ -148,11 +181,46 @@ function getCoverTransform() {
     ox = 0;
     oy = (ch - drawH) / 2;
   }
-  return { sx: drawW, sy: drawH, ox, oy };
+  return { sx: drawW, sy: drawH, ox, oy, vw, vh };
 }
 
 function px(lm, t) { return lm.x * t.sx + t.ox; }
 function py(lm, t) { return lm.y * t.sy + t.oy; }
+
+// Draw text that stays readable even when the canvas is CSS-mirrored.
+// align: 'left' | 'center' | 'right' — anchors at canvasX in the same way as
+// the equivalent ctx.textAlign would when un-mirrored.
+function drawText(text, canvasX, canvasY, align) {
+  if (!settings.mirror) {
+    ctx.textAlign = align || 'left';
+    ctx.fillText(text, canvasX, canvasY);
+    return;
+  }
+  const w = ctx.measureText(text).width;
+  let originX;
+  if (align === 'right')        originX = canvasX;
+  else if (align === 'center')  originX = canvasX + w / 2;
+  else /* left / default */     originX = canvasX + w;
+
+  ctx.save();
+  ctx.translate(originX, 0);
+  ctx.scale(-1, 1);
+  ctx.textAlign = 'left';
+  ctx.fillText(text, 0, canvasY);
+  ctx.restore();
+}
+
+// Is a canvas-space point inside the current Zone? Accounts for mirror.
+// When zone is off, everything is "inside".
+function pointInZone(canvasX, canvasY) {
+  if (!settings.zone) return true;
+  const visX = settings.mirror ? canvasEl.width - canvasX : canvasX;
+  const zx = roi.x * canvasEl.width;
+  const zy = roi.y * canvasEl.height;
+  const zw = roi.w * canvasEl.width;
+  const zh = roi.h * canvasEl.height;
+  return visX >= zx && visX <= zx + zw && canvasY >= zy && canvasY <= zy + zh;
+}
 
 function drawConnections(landmarks, conns, t, color, thickness, glowColor) {
   if (settings.glow && glowColor) {
@@ -219,8 +287,7 @@ function drawHand(landmarks, handedness, t) {
   const palm = landmarks[9];
   ctx.font = '700 14px "Segoe UI", system-ui, sans-serif';
   ctx.fillStyle = colors.secondary;
-  ctx.textAlign = 'center';
-  ctx.fillText(handedness.toUpperCase(), px(palm, t), py(palm, t) - 34);
+  drawText(handedness.toUpperCase(), px(palm, t), py(palm, t) - 34, 'center');
 }
 
 function drawFace(landmarks, t) {
@@ -259,10 +326,124 @@ function drawFace(landmarks, t) {
   if (landmarks[10]) {
     ctx.font = '700 14px "Segoe UI", system-ui, sans-serif';
     ctx.fillStyle = FACE_COLOR.secondary;
-    ctx.textAlign = 'center';
-    ctx.fillText('FACE', px(landmarks[10], t), py(landmarks[10], t) - 14);
+    drawText('FACE', px(landmarks[10], t), py(landmarks[10], t) - 14, 'center');
   }
 }
+
+function drawPose(landmarks, t) {
+  if (!landmarks) return;
+
+  if (settings.skeleton && window.POSE_CONNECTIONS) {
+    drawConnections(landmarks, window.POSE_CONNECTIONS, t,
+      '#ffffff', 3, BODY_COLOR.primary);
+  }
+
+  const jointSprite = settings.glow ? sprites.Body.joint : sprites.Body.jointFlat;
+  const jointSize   = settings.glow ? 14 : 7;
+
+  // Skip face mini-points (0..10) — face module already renders them when active.
+  for (let i = 11; i < landmarks.length; i++) {
+    const lm = landmarks[i];
+    if (!lm || (lm.visibility !== undefined && lm.visibility < 0.4)) continue;
+    const x = px(lm, t);
+    const y = py(lm, t);
+    ctx.drawImage(jointSprite, x - jointSize, y - jointSize, jointSize * 2, jointSize * 2);
+  }
+
+  const head = landmarks[0];
+  if (head) {
+    ctx.font = '700 14px "Segoe UI", system-ui, sans-serif';
+    ctx.fillStyle = BODY_COLOR.secondary;
+    drawText('BODY', px(head, t), py(head, t) - 28, 'center');
+  }
+}
+
+function colorForClass(cls) {
+  let h = 0;
+  for (let i = 0; i < cls.length; i++) h = (h * 31 + cls.charCodeAt(i)) >>> 0;
+  return OBJECT_PALETTE[h % OBJECT_PALETTE.length];
+}
+
+function drawObjects(predictions, t) {
+  if (!predictions || !predictions.length) return 0;
+  const vw = t.vw, vh = t.vh;
+  if (!vw || !vh) return 0;
+
+  ctx.font = '600 13px "Segoe UI", system-ui, sans-serif';
+  ctx.textBaseline = 'top';
+
+  // Zone rect in canvas coords. The zone box is drawn as a non-mirrored DOM
+  // overlay, so its visual X = canvasW - canvasX when mirror is on.
+  let zoneRect = null;
+  if (settings.zone) {
+    const zx = roi.x * canvasEl.width;
+    const zy = roi.y * canvasEl.height;
+    const zw = roi.w * canvasEl.width;
+    const zh = roi.h * canvasEl.height;
+    zoneRect = { x: zx, y: zy, w: zw, h: zh };
+  }
+
+  let shown = 0;
+  for (const p of predictions) {
+    const [bx, by, bw, bh] = p.bbox;
+    const x = (bx / vw) * t.sx + t.ox;
+    const y = (by / vh) * t.sy + t.oy;
+    const w = (bw / vw) * t.sx;
+    const h = (bh / vh) * t.sy;
+    const color = colorForClass(p.class);
+
+    if (zoneRect) {
+      // Convert bbox center to the same screen-space the zone lives in.
+      let visCenterX = x + w / 2;
+      const visCenterY = y + h / 2;
+      if (settings.mirror) visCenterX = canvasEl.width - visCenterX;
+      if (visCenterX < zoneRect.x || visCenterX > zoneRect.x + zoneRect.w ||
+          visCenterY < zoneRect.y || visCenterY > zoneRect.y + zoneRect.h) {
+        continue;
+      }
+    }
+    shown++;
+
+    if (settings.glow) {
+      ctx.save();
+      ctx.shadowColor = color;
+      ctx.shadowBlur = 18;
+      ctx.strokeStyle = color;
+      ctx.lineWidth = 2.5;
+      ctx.strokeRect(x, y, w, h);
+      ctx.restore();
+    } else {
+      ctx.strokeStyle = color;
+      ctx.lineWidth = 2;
+      ctx.strokeRect(x, y, w, h);
+    }
+
+    const label = `${p.class} ${(p.score * 100) | 0}%`;
+    const padX = 6, padY = 4;
+    const textW = ctx.measureText(label).width;
+    const tagW = textW + padX * 2;
+    const tagH = 20;
+    let tagY = y - tagH - 2;
+    if (tagY < 0) tagY = y + 2;
+
+    // The tag rectangle hugs the top-left of the bbox visually. Under mirror,
+    // canvas-X gets reflected, so place the tag rect at canvasW - x - tagW so
+    // its visible position is the same [x, x+tagW] as the un-mirrored case.
+    const tagX = settings.mirror ? (canvasEl.width - x - tagW) : x;
+    ctx.fillStyle = color;
+    ctx.fillRect(tagX, tagY, tagW, tagH);
+    ctx.fillStyle = '#000';
+    // drawText with align='left' under mirror renders so its visible left edge
+    // is at (canvasW - labelX - textW). We want that to equal (x + padX).
+    const labelX = settings.mirror
+      ? (canvasEl.width - x - padX - textW)
+      : (x + padX);
+    drawText(label, labelX, tagY + padY, 'left');
+  }
+  return shown;
+}
+
+let lastShownObjects = 0;
 
 function drawScanOverlay() {
   const w = scanEl.width;
@@ -271,13 +452,11 @@ function drawScanOverlay() {
 
   const t = (performance.now() - scanStart) / 1000;
 
-  // Center face-shaped guide oval (estimate of where face will be)
   const cx = w * 0.5;
   const cy = h * 0.45;
   const rx = Math.min(w, h) * 0.22;
   const ry = rx * 1.3;
 
-  // Guide oval
   scanCtx.save();
   scanCtx.strokeStyle = 'rgba(0, 224, 255, 0.45)';
   scanCtx.lineWidth = 2;
@@ -289,7 +468,6 @@ function drawScanOverlay() {
   scanCtx.setLineDash([]);
   scanCtx.restore();
 
-  // Animated scan line moving up/down through the oval
   const scanY = cy + Math.sin(t * 2) * ry;
   const scanGrad = scanCtx.createLinearGradient(0, scanY - 30, 0, scanY + 30);
   scanGrad.addColorStop(0, 'rgba(0, 224, 255, 0)');
@@ -303,7 +481,6 @@ function drawScanOverlay() {
   scanCtx.fillRect(cx - rx, scanY - 30, rx * 2, 60);
   scanCtx.restore();
 
-  // Animated dots orbiting the oval
   scanCtx.globalCompositeOperation = 'lighter';
   const dotCount = 28;
   for (let i = 0; i < dotCount; i++) {
@@ -314,20 +491,9 @@ function drawScanOverlay() {
     scanCtx.globalAlpha = 0.3 + 0.7 * pulse;
     scanCtx.drawImage(sprites.Face.scan, dx - 6, dy - 6, 12, 12);
   }
-
-  // Random "scanning" particles inside oval
-  const particles = 18;
-  for (let i = 0; i < particles; i++) {
-    const seed = (i + 1) * 137.5;
-    const px2 = cx + Math.cos(seed + t * 1.5) * rx * 0.6 * Math.sin(t + i);
-    const py2 = cy + Math.sin(seed + t * 1.2) * ry * 0.6 * Math.cos(t + i);
-    scanCtx.globalAlpha = 0.4 + 0.4 * Math.sin(t * 2 + i);
-    scanCtx.drawImage(sprites.Face.scan, px2 - 4, py2 - 4, 8, 8);
-  }
   scanCtx.globalAlpha = 1;
   scanCtx.globalCompositeOperation = 'source-over';
 
-  // Scanning text under the oval
   scanCtx.font = '600 13px "Segoe UI", system-ui, sans-serif';
   scanCtx.textAlign = 'center';
   const dots = '.'.repeat((Math.floor(t * 2) % 4));
@@ -372,6 +538,30 @@ function maybeMarkDetected() {
   scanEl.classList.toggle('active', scanning);
 }
 
+// Per-frame visible counts (post-zone-filter).
+const shown = { hands: 0, faces: 0, body: 0, objects: 0 };
+
+function updateCounter() {
+  // Choose what counter to show based on what's enabled (priority order).
+  if (settings.object) {
+    const n = shown.objects;
+    countNum.textContent = n;
+    countLabel.textContent = n === 1 ? 'object' : 'objects';
+  } else if (settings.body) {
+    countNum.textContent = shown.body;
+    countLabel.textContent = 'body';
+  } else if (settings.hand) {
+    countNum.textContent = shown.hands;
+    countLabel.textContent = '/ 2 hands';
+  } else if (settings.face) {
+    countNum.textContent = shown.faces;
+    countLabel.textContent = shown.faces === 1 ? 'face' : 'faces';
+  } else {
+    countNum.textContent = 0;
+    countLabel.textContent = 'idle';
+  }
+}
+
 function render() {
   ctx.clearRect(0, 0, canvasEl.width, canvasEl.height);
   const t = getCoverTransform();
@@ -379,23 +569,55 @@ function render() {
   pruneTrail();
   drawTrail();
 
-  let count = 0;
+  shown.hands = shown.faces = shown.body = shown.objects = 0;
+
+  if (settings.body && latestPose?.poseLandmarks) {
+    const lm = latestPose.poseLandmarks;
+    // Use torso center (avg of shoulders 11/12 and hips 23/24) as anchor.
+    const anchors = [lm[11], lm[12], lm[23], lm[24]].filter(Boolean);
+    let inside = true;
+    if (settings.zone && anchors.length) {
+      const ax = anchors.reduce((s, p) => s + px(p, t), 0) / anchors.length;
+      const ay = anchors.reduce((s, p) => s + py(p, t), 0) / anchors.length;
+      inside = pointInZone(ax, ay);
+    }
+    if (inside) {
+      drawPose(lm, t);
+      shown.body = 1;
+    }
+  }
+
   if (settings.hand && latestHands) {
     const handsArr = latestHands.multiHandLandmarks || [];
     const handedness = latestHands.multiHandedness || [];
-    count = handsArr.length;
     for (let i = 0; i < handsArr.length; i++) {
+      const lms = handsArr[i];
+      // Use the palm (landmark 9) as anchor.
+      if (settings.zone && lms[9] && !pointInZone(px(lms[9], t), py(lms[9], t))) continue;
       const raw = handedness[i]?.label || 'Left';
-      const label = raw === 'Left' ? 'Right' : 'Left';
-      drawHand(handsArr[i], label, t);
+      const label = (currentFacing === 'user' && settings.mirror)
+        ? (raw === 'Left' ? 'Right' : 'Left')
+        : raw;
+      drawHand(lms, label, t);
+      shown.hands++;
     }
   }
-  handCount.textContent = count;
 
   if (settings.face && latestFace) {
     const faces = latestFace.multiFaceLandmarks || [];
-    for (const face of faces) drawFace(face, t);
+    for (const face of faces) {
+      // Use nose tip (landmark 1) as anchor.
+      if (settings.zone && face[1] && !pointInZone(px(face[1], t), py(face[1], t))) continue;
+      drawFace(face, t);
+      shown.faces++;
+    }
   }
+
+  if (settings.object && latestObjects.length) {
+    shown.objects = drawObjects(latestObjects, t) || 0;
+  }
+
+  updateCounter();
 
   maybeMarkDetected();
   if (scanning && settings.face) {
@@ -407,7 +629,7 @@ function render() {
   updateFps();
   if (settings.face && scanning) {
     setStatus('scanning', 'Analyzing…');
-  } else if (settings.hand || settings.face) {
+  } else if (settings.hand || settings.face || settings.body || settings.object) {
     setStatus('live', `Live · ${lastFps} fps`);
   } else {
     setStatus(null, 'Idle');
@@ -421,11 +643,23 @@ function showLoaderError(msg, allowRetry) {
   retryBtn.classList.toggle('hidden', !allowRetry);
 }
 
-if (typeof window.Hands === 'undefined' || typeof window.FaceMesh === 'undefined' || typeof window.Camera === 'undefined') {
+if (typeof window.Hands === 'undefined' ||
+    typeof window.FaceMesh === 'undefined' ||
+    typeof window.Pose === 'undefined' ||
+    typeof window.Camera === 'undefined') {
   showLoaderError('Failed to load MediaPipe libraries from CDN. Check your connection and reload.', true);
 }
 
-let hands, faceMesh, camera;
+let hands, faceMesh, pose, camera;
+let cocoModel = null;
+let cocoLoading = null;
+
+function modelComplexity() {
+  // Turbo = lightest models. Mobile defaults to lightest regardless.
+  if (settings.turbo || MOBILE) return 0;
+  return 1;
+}
+
 try {
   hands = new Hands({
     locateFile: (file) =>
@@ -433,9 +667,9 @@ try {
   });
   hands.setOptions({
     maxNumHands: 2,
-    modelComplexity: 1,
+    modelComplexity: modelComplexity(),
     minDetectionConfidence: 0.6,
-    minTrackingConfidence: 0.6,
+    minTrackingConfidence: 0.5,
     selfieMode: false,
   });
   hands.onResults((r) => { latestHands = r; });
@@ -451,15 +685,67 @@ try {
     minTrackingConfidence: 0.5,
   });
   faceMesh.onResults((r) => { latestFace = r; });
+
+  pose = new Pose({
+    locateFile: (file) =>
+      `https://cdn.jsdelivr.net/npm/@mediapipe/pose@0.5.1675469404/${file}`,
+  });
+  pose.setOptions({
+    modelComplexity: modelComplexity(),
+    smoothLandmarks: true,
+    enableSegmentation: false,
+    minDetectionConfidence: 0.5,
+    minTrackingConfidence: 0.5,
+  });
+  pose.onResults((r) => { latestPose = r; });
 } catch (e) {
   console.error('MediaPipe init failed:', e);
   showLoaderError('Could not initialize MediaPipe: ' + (e.message || e), true);
 }
 
-let processing = false;
+function loadCocoModel() {
+  if (cocoModel || cocoLoading) return cocoLoading || Promise.resolve(cocoModel);
+  if (!window.cocoSsd) {
+    return Promise.reject(new Error('COCO-SSD library not loaded'));
+  }
+  // lite_mobilenet_v2 is the smallest/fastest variant — best for mobile.
+  cocoLoading = cocoSsd.load({ base: 'lite_mobilenet_v2' })
+    .then((m) => { cocoModel = m; cocoLoading = null; return m; })
+    .catch((err) => { cocoLoading = null; throw err; });
+  return cocoLoading;
+}
 
-function isMobile() {
-  return /android|iphone|ipad|ipod|mobile/i.test(navigator.userAgent || '');
+let processing = false;
+let cocoBusy = false;
+let frameCounter = 0;
+
+async function onFrame() {
+  if (processing) return;
+  processing = true;
+  try {
+    const tasks = [];
+    if (settings.hand) tasks.push(hands.send({ image: videoEl }));
+    if (settings.face) tasks.push(faceMesh.send({ image: videoEl }));
+    if (settings.body) tasks.push(pose.send({ image: videoEl }));
+    if (tasks.length) await Promise.all(tasks);
+
+    // Run object detection on a slower cadence — it's the heaviest model.
+    if (settings.object && cocoModel && !cocoBusy) {
+      frameCounter++;
+      const stride = settings.turbo || MOBILE ? 4 : 2;
+      if (frameCounter % stride === 0) {
+        cocoBusy = true;
+        cocoModel.detect(videoEl, 20, 0.5)
+          .then((preds) => { latestObjects = preds; })
+          .catch((e) => console.warn('coco detect error', e))
+          .finally(() => { cocoBusy = false; });
+      }
+    }
+  } catch (e) {
+    console.warn('frame processing error', e);
+  } finally {
+    processing = false;
+  }
 }
 
 function startCamera() {
@@ -477,25 +763,14 @@ function startCamera() {
     return;
   }
 
-  const w = isMobile() ? 360 : 480;
-  const h = isMobile() ? 480 : 360;
+  // Lower res = faster inference. Turbo / mobile drops further.
+  const fast = settings.turbo || MOBILE;
+  const w = fast ? 320 : 480;
+  const h = fast ? 240 : 360;
 
   camera = new Camera(videoEl, {
-    onFrame: async () => {
-      if (processing) return;
-      processing = true;
-      try {
-        const tasks = [];
-        if (settings.hand) tasks.push(hands.send({ image: videoEl }));
-        if (settings.face) tasks.push(faceMesh.send({ image: videoEl }));
-        await Promise.all(tasks);
-      } catch (e) {
-        console.warn('frame processing error', e);
-      } finally {
-        processing = false;
-      }
-    },
-    facingMode: 'user',
+    onFrame,
+    facingMode: currentFacing,
     width: w,
     height: h,
   });
@@ -517,6 +792,30 @@ function startCamera() {
     });
 }
 
+async function switchCamera() {
+  currentFacing = currentFacing === 'user' ? 'environment' : 'user';
+  // Front cam mirrors naturally; rear cam should NOT mirror.
+  const wantMirror = currentFacing === 'user';
+  settings.mirror = wantMirror;
+  stageEl.classList.toggle('mirror', wantMirror);
+  btnMirror.classList.toggle('active', wantMirror);
+
+  loaderEl.classList.remove('hidden');
+  loaderTxt.textContent = 'Switching camera…';
+  retryBtn.classList.add('hidden');
+
+  try {
+    if (camera && camera.stop) await camera.stop();
+  } catch (_) {}
+  try {
+    const stream = videoEl.srcObject;
+    if (stream && stream.getTracks) stream.getTracks().forEach((t) => t.stop());
+    videoEl.srcObject = null;
+  } catch (_) {}
+
+  startCamera();
+}
+
 retryBtn.addEventListener('click', () => {
   if (camera) {
     try { camera.stop && camera.stop(); } catch (_) {}
@@ -524,7 +823,13 @@ retryBtn.addEventListener('click', () => {
   startCamera();
 });
 
-if (hands && faceMesh) startCamera();
+camSwitch.addEventListener('click', () => {
+  camSwitch.classList.add('spinning');
+  setTimeout(() => camSwitch.classList.remove('spinning'), 600);
+  switchCamera();
+});
+
+if (hands && faceMesh && pose) startCamera();
 
 function bindToggle(btn, key, onChange) {
   btn.addEventListener('click', () => {
@@ -542,6 +847,117 @@ bindToggle(btnFace, 'face', () => {
   if (!settings.face) latestFace = null;
   firstDetectionAt = 0;
 });
+bindToggle(btnBody, 'body', () => {
+  if (!settings.body) latestPose = null;
+});
+bindToggle(btnObject, 'object', () => {
+  if (settings.object) {
+    if (!cocoModel) {
+      btnObject.classList.add('loading');
+      loadCocoModel()
+        .then(() => { btnObject.classList.remove('loading'); })
+        .catch((e) => {
+          console.error('COCO model load failed', e);
+          btnObject.classList.remove('loading');
+          settings.object = false;
+          btnObject.classList.remove('active');
+          alert('Object detection model failed to load. Check your connection.');
+        });
+    }
+  } else {
+    latestObjects = [];
+  }
+});
+
+bindToggle(btnZone, 'zone', () => {
+  roiEl.classList.toggle('hidden', !settings.zone);
+  if (settings.zone) updateRoiDom();
+});
+
+function updateRoiDom() {
+  roiEl.style.left   = (roi.x * 100) + '%';
+  roiEl.style.top    = (roi.y * 100) + '%';
+  roiEl.style.width  = (roi.w * 100) + '%';
+  roiEl.style.height = (roi.h * 100) + '%';
+}
+updateRoiDom();
+
+// --- ROI drag / resize -----------------------------------------------------
+const MIN_ROI = 0.08; // minimum size as fraction of stage
+let drag = null;
+
+function pointerPos(e) {
+  const r = stageEl.getBoundingClientRect();
+  return {
+    fx: (e.clientX - r.left) / r.width,
+    fy: (e.clientY - r.top) / r.height,
+  };
+}
+
+function clamp(v, lo, hi) { return Math.max(lo, Math.min(hi, v)); }
+
+roiEl.addEventListener('pointerdown', (e) => {
+  e.preventDefault();
+  e.stopPropagation();
+  const handle = e.target.closest('.roi-handle');
+  const start = pointerPos(e);
+  drag = {
+    mode: handle ? handle.dataset.handle : 'move',
+    startX: start.fx,
+    startY: start.fy,
+    origin: { ...roi },
+    pointerId: e.pointerId,
+  };
+  roiEl.setPointerCapture(e.pointerId);
+});
+
+roiEl.addEventListener('pointermove', (e) => {
+  if (!drag) return;
+  const p = pointerPos(e);
+  const dx = p.fx - drag.startX;
+  const dy = p.fy - drag.startY;
+  const o = drag.origin;
+
+  if (drag.mode === 'move') {
+    roi.x = clamp(o.x + dx, 0, 1 - o.w);
+    roi.y = clamp(o.y + dy, 0, 1 - o.h);
+  } else {
+    let x = o.x, y = o.y, w = o.w, h = o.h;
+    if (drag.mode.includes('e')) w = clamp(o.w + dx, MIN_ROI, 1 - o.x);
+    if (drag.mode.includes('s')) h = clamp(o.h + dy, MIN_ROI, 1 - o.y);
+    if (drag.mode.includes('w')) {
+      const newX = clamp(o.x + dx, 0, o.x + o.w - MIN_ROI);
+      w = o.w + (o.x - newX);
+      x = newX;
+    }
+    if (drag.mode.includes('n')) {
+      const newY = clamp(o.y + dy, 0, o.y + o.h - MIN_ROI);
+      h = o.h + (o.y - newY);
+      y = newY;
+    }
+    roi.x = x; roi.y = y; roi.w = w; roi.h = h;
+  }
+  updateRoiDom();
+});
+
+function endDrag(e) {
+  if (!drag) return;
+  try { roiEl.releasePointerCapture(drag.pointerId); } catch (_) {}
+  drag = null;
+}
+roiEl.addEventListener('pointerup', endDrag);
+roiEl.addEventListener('pointercancel', endDrag);
+roiEl.addEventListener('lostpointercapture', endDrag);
+
+window.addEventListener('resize', updateRoiDom);
+// --------------------------------------------------------------------------
+bindToggle(btnTurbo, 'turbo', () => {
+  // Re-tune model options for new speed mode.
+  try {
+    hands.setOptions({ modelComplexity: modelComplexity() });
+    pose.setOptions({ modelComplexity: modelComplexity() });
+  } catch (_) {}
+});
 bindToggle(btnSkeleton, 'skeleton');
 bindToggle(btnGlow, 'glow');
 bindToggle(btnTrail, 'trail', () => {
@@ -551,7 +967,7 @@ bindToggle(btnMirror, 'mirror', () => {
   stageEl.classList.toggle('mirror', settings.mirror);
 });
 
-[btnHand, btnFace, btnSkeleton, btnGlow, btnTrail, btnMirror].forEach((b) => {
+[btnHand, btnFace, btnBody, btnObject, btnZone, btnTurbo, btnSkeleton, btnGlow, btnTrail, btnMirror].forEach((b) => {
   const k = b.id.replace('toggle-', '');
   b.classList.toggle('active', !!settings[k]);
 });

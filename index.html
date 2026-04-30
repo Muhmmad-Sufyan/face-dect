@@ -1,0 +1,62 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <meta name="theme-color" content="#06070d" />
+  <title>Two Hands Tracking — MediaPipe</title>
+  <link rel="stylesheet" href="style.css" />
+</head>
+<body>
+  <div class="app">
+    <header class="hud">
+      <h1>Two Hands Tracking</h1>
+      <p class="subtitle">Real-time hand detection powered by MediaPipe</p>
+    </header>
+
+    <div class="stage">
+      <video id="video" autoplay playsinline muted></video>
+      <canvas id="canvas"></canvas>
+
+      <div id="loader" class="loader">
+        <div class="spinner"></div>
+        <p id="loader-text">Loading model & starting camera…</p>
+        <button id="retry-btn" class="btn retry hidden">Retry</button>
+      </div>
+
+      <canvas id="scan-canvas" class="scan-canvas"></canvas>
+
+      <div id="status" class="status">
+        <span class="dot"></span>
+        <span id="status-text">Initializing</span>
+      </div>
+
+      <div class="counter">
+        <span id="hand-count">0</span> / 2 hands
+      </div>
+    </div>
+
+    <footer class="controls">
+      <div class="control-group">
+        <span class="group-label">Detect</span>
+        <button id="toggle-hand" class="btn primary active">Hands</button>
+        <button id="toggle-face" class="btn primary">Face</button>
+      </div>
+      <div class="control-divider"></div>
+      <div class="control-group">
+        <span class="group-label">Effects</span>
+        <button id="toggle-skeleton" class="btn active">Skeleton</button>
+        <button id="toggle-glow" class="btn active">Glow</button>
+        <button id="toggle-trail" class="btn active">Trail</button>
+        <button id="toggle-mirror" class="btn active">Mirror</button>
+      </div>
+    </footer>
+  </div>
+
+  <script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands@0.4.1675469240/hands.js" crossorigin="anonymous"></script>
+  <script src="https://cdn.jsdelivr.net/npm/@mediapipe/face_mesh@0.4.1633559619/face_mesh.js" crossorigin="anonymous"></script>
+  <script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils@0.3.1675466862/camera_utils.js" crossorigin="anonymous"></script>
+  <script src="https://cdn.jsdelivr.net/npm/@mediapipe/drawing_utils@0.3.1675466124/drawing_utils.js" crossorigin="anonymous"></script>
+  <script src="index.js"></script>
+</body>
+</html>
